@@ -5,6 +5,7 @@ services:
     restart: unless-stopped
     environment:
       DRIVE_PARENT_ID: ${DRIVE_PARENT_ID:?Set DRIVE_PARENT_ID in .env}
+      DISCORD_WEBHOOK_URL: ${DISCORD_WEBHOOK_URL:-}
       VAULTWARDEN_CONTAINER: ${VAULTWARDEN_CONTAINER:-vaultwarden}
       VAULTWARDEN_DATA_DIR: ${VAULTWARDEN_DATA_DIR:-/data}
       BACKUP_TIME: ${BACKUP_TIME:-02:00}

@@ -8,6 +8,7 @@ The container runs this process continuously. At BACKUP_TIME each day it:
   4. cleans up the temporary SQLite snapshot inside Vaultwarden
 """
 
+import json
 import logging
 import os
 import re
@@ -16,6 +17,7 @@ import time
 from datetime import datetime, timedelta
 from os.path import basename, getsize
 from pathlib import Path
+from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 import docker
@@ -150,8 +152,29 @@ def next_backup_dt(now, backup_time):
     return target
 
 
+def send_discord_message(content):
+    """Send a Discord webhook message. Missing/invalid webhooks are logged."""
+    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL")
+    if not webhook_url:
+        log.info("DISCORD_WEBHOOK_URL not set; skipping Discord alert")
+        return
+
+    try:
+        data = json.dumps({"content": content}).encode("utf-8")
+        request = Request(
+            webhook_url,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urlopen(request, timeout=10) as response:
+            log.info("Discord alert sent (HTTP %s)", response.status)
+    except Exception:  # pylint: disable=broad-exception-caught
+        log.warning("Failed to send Discord alert", exc_info=True)
+
+
 def run_backup(container, data_dir, parent_id, tz):
-    """Perform one full backup-and-upload cycle."""
+    """Perform one full backup-and-upload cycle and return its result."""
     now = datetime.now(tz)
     with tempfile.TemporaryDirectory() as tmpdir:
         dest = Path(tmpdir) / "vaultwarden_backup.tar.gz"
@@ -159,6 +182,7 @@ def run_backup(container, data_dir, parent_id, tz):
         name = f"vaultwarden_backup_{now.isoformat()}.tar.gz"
         file_id = upload_to_drive(str(dest), name, parent_id)
         log.info("Uploaded %s (%s bytes) as Drive file %s", name, size, file_id)
+        return name, size, file_id
 
 
 def main():
@@ -173,21 +197,30 @@ def main():
     backup_time = os.environ.get("BACKUP_TIME", "02:00")
     tz = ZoneInfo(os.environ.get("TZ", "America/New_York"))
 
+    def run_and_notify():
+        try:
+            name, size, file_id = run_backup(container, data_dir, parent_id, tz)
+            send_discord_message(
+                f"✅ Vaultwarden backup uploaded: {name} ({size} bytes) "
+                f"https://drive.google.com/file/d/{file_id}/view"
+            )
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            log.exception("Nightly Vaultwarden backup failed; will retry tomorrow")
+            send_discord_message(f"❌ Vaultwarden backup failed: {exc}")
+
     if os.environ.get("RUN_ON_START", "").lower() in ("1", "true", "yes"):
         log.info("RUN_ON_START set; backing up immediately")
-        run_backup(container, data_dir, parent_id, tz)
+        run_and_notify()
 
     while True:
         now = datetime.now(tz)
         target = next_backup_dt(now, backup_time)
         sleep_seconds = max(1.0, (target - now).total_seconds())
-        log.info("Next Vaultwarden backup at %s (%0.0fs from now)", target, sleep_seconds)
+        log.info(
+            "Next Vaultwarden backup at %s (%0.0fs from now)", target, sleep_seconds
+        )
         time.sleep(sleep_seconds)
-
-        try:
-            run_backup(container, data_dir, parent_id, tz)
-        except Exception:  # pylint: disable=broad-exception-caught
-            log.exception("Nightly Vaultwarden backup failed; will retry tomorrow")
+        run_and_notify()
 
 
 if __name__ == "__main__":

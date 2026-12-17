@@ -8,6 +8,7 @@ Google Drive every night.
 1. Put a Google service-account JSON key in `./credentials.json`. The service
    account needs write access to the Drive folder used for backups.
 2. Copy `.env.example` to `.env` and set `DRIVE_PARENT_ID` to that folder ID.
+   Set `DISCORD_WEBHOOK_URL` to receive success/failure alerts.
 3. Start the container:
 
    ```sh
@@ -19,9 +20,12 @@ The container sleeps until `BACKUP_TIME` (default `02:00`) each day, then:
 - runs `/vaultwarden backup` inside the Vaultwarden container
 - streams `/data` out as a gzipped tar, excluding the live SQLite DB files
 - uploads the archive to the configured Google Drive folder
+- sends a success alert to the configured Discord webhook
 - removes the temporary SQLite snapshot from the Vaultwarden data dir
 
 `RUN_ON_START=true` will run one backup immediately at startup.
+
+Failures are also posted to the Discord webhook.
 
 ## Notes
 
