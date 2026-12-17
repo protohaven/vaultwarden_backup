@@ -206,7 +206,11 @@ def main():
             )
         except Exception as exc:  # pylint: disable=broad-exception-caught
             log.exception("Nightly Vaultwarden backup failed; will retry tomorrow")
-            send_discord_message(f"❌ Vaultwarden backup failed: {exc}")
+            send_discord_message(
+                f"❌ Vaultwarden backup failed: {exc}\n"
+                "This alert is from the Vaultwarden backup sidecar running on "
+                "the container host — not a Cronicle job."
+            )
 
     if os.environ.get("RUN_ON_START", "").lower() in ("1", "true", "yes"):
         log.info("RUN_ON_START set; backing up immediately")
