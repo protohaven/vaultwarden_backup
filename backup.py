@@ -28,7 +28,7 @@ from googleapiclient.http import MediaFileUpload
 log = logging.getLogger("vaultwarden_backup")
 
 BACKUP_PATH_RE = re.compile(r"Backup to '([^']+)' was successful")
-DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
+DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
 
 def _drive_service():
@@ -157,6 +157,9 @@ def send_discord_message(content):
     webhook_url = os.environ.get("DISCORD_WEBHOOK_URL")
     if not webhook_url:
         log.info("DISCORD_WEBHOOK_URL not set; skipping Discord alert")
+        return
+    if not webhook_url.startswith("https://"):
+        log.warning("Refusing to send Discord alert over a non-HTTPS URL")
         return
 
     try:

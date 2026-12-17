@@ -5,8 +5,9 @@ Google Drive every night.
 
 ## Setup
 
-1. Put a Google service-account JSON key in `./credentials.json`. The service
-   account needs write access to the Drive folder used for backups.
+1. Put a Google service-account JSON key in `./credentials.json` and run
+   `chmod 600 ./credentials.json`. The service account needs write access to
+   the Drive folder used for backups.
 2. Copy `.env.example` to `.env` and set `DRIVE_PARENT_ID` to that folder ID.
    Set `DISCORD_WEBHOOK_URL` to receive success/failure alerts.
 3. Start the container:
@@ -34,3 +35,5 @@ Failures are also posted to the Discord webhook.
   this container only on the Docker host where Vaultwarden runs.
 - The service account credentials are mounted read-only at
   `/secrets/credentials.json`.
+- The app requests only the `drive.file` OAuth scope, so it cannot read other
+  files in the Drive account.
