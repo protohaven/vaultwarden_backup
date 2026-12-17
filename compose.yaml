@@ -1,0 +1,16 @@
+services:
+  vaultwarden-backup:
+    build: .
+    container_name: vaultwarden_backup
+    restart: unless-stopped
+    environment:
+      DRIVE_PARENT_ID: ${DRIVE_PARENT_ID:?Set DRIVE_PARENT_ID in .env}
+      VAULTWARDEN_CONTAINER: ${VAULTWARDEN_CONTAINER:-vaultwarden}
+      VAULTWARDEN_DATA_DIR: ${VAULTWARDEN_DATA_DIR:-/data}
+      BACKUP_TIME: ${BACKUP_TIME:-02:00}
+      TZ: ${TZ:-America/New_York}
+      RUN_ON_START: ${RUN_ON_START:-false}
+      GOOGLE_APPLICATION_CREDENTIALS: /secrets/credentials.json
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./credentials.json:/secrets/credentials.json:ro

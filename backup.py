@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Nightly sidecar backup for a local Vaultwarden container.
+
+The container runs this process continuously. At BACKUP_TIME each day it:
+  1. runs ``/vaultwarden backup`` inside the Vaultwarden container
+  2. streams a filtered tar.gz of the Vaultwarden data dir out of it
+  3. uploads the archive to Google Drive
+  4. cleans up the temporary SQLite snapshot inside Vaultwarden
+"""
+
+import logging
+import os
+import re
+import tempfile
+import time
+from datetime import datetime, timedelta
+from os.path import basename, getsize
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import docker
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+
+log = logging.getLogger("vaultwarden_backup")
+
+BACKUP_PATH_RE = re.compile(r"Backup to '([^']+)' was successful")
+DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
+
+
+def _drive_service():
+    creds = service_account.Credentials.from_service_account_file(
+        os.environ["GOOGLE_APPLICATION_CREDENTIALS"]
+    ).with_scopes(DRIVE_SCOPES)
+    return build("drive", "v3", credentials=creds)
+
+
+def upload_to_drive(src, name, parent_id):
+    """Upload a local file to Google Drive and return its file ID."""
+    media = MediaFileUpload(
+        src, mimetype="application/x-gzip-compressed", resumable=True
+    )
+    file = (
+        _drive_service()
+        .files()
+        .create(
+            body={"name": name, "parents": [parent_id]},
+            media_body=media,
+            fields="id",
+            supportsAllDrives=True,
+        )
+        .execute()
+    )
+    return file["id"]
+
+
+def _docker_client():
+    return docker.APIClient(
+        base_url=os.environ.get("DOCKER_HOST", "unix://var/run/docker.sock")
+    )
+
+
+def _exec(container, cmd):
+    """Run a command in a container and return (exit_code, output)."""
+    cli = _docker_client()
+    exec_id = cli.exec_create(container, cmd, stdout=True, stderr=True)
+    output = cli.exec_start(exec_id)
+    return cli.exec_inspect(exec_id)["ExitCode"], output
+
+
+def _run(container, cmd, check=True):
+    exit_code, output = _exec(container, cmd)
+    if check and exit_code != 0:
+        raise RuntimeError(f"Command failed ({exit_code}): {cmd}: {output!r}")
+    return exit_code, output
+
+
+def _stream_to_file(container, cmd, dest):
+    """Stream a command's stdout from a container into a local file."""
+    cli = _docker_client()
+    exec_id = cli.exec_create(container, cmd, stdout=True, stderr=True)
+    with open(dest, "wb") as f:
+        for chunk in cli.exec_start(exec_id, stream=True):
+            f.write(chunk)
+    exit_code = cli.exec_inspect(exec_id)["ExitCode"]
+    if exit_code != 0:
+        raise RuntimeError(f"Command failed ({exit_code}): {cmd}")
+
+
+def backup_vaultwarden(container, data_dir, dest):
+    """Create a tar.gz backup of the Vaultwarden data dir and return its size."""
+    exit_code, output = _run(container, ["/vaultwarden", "backup"])
+    if exit_code != 0:
+        raise RuntimeError(f"Vaultwarden backup command failed: {output!r}")
+
+    match = BACKUP_PATH_RE.search(output.decode("utf-8", "replace"))
+    if not match:
+        raise RuntimeError(f"Could not parse Vaultwarden backup path: {output!r}")
+    backup_file = match.group(1)
+
+    # Remove stale local snapshots; uploaded archives are the real backups.
+    _run(
+        container,
+        [
+            "find",
+            data_dir,
+            "-maxdepth",
+            "1",
+            "-type",
+            "f",
+            "-name",
+            "db_*.sqlite3",
+            "!",
+            "-name",
+            basename(backup_file),
+            "-delete",
+        ],
+        check=False,
+    )
+
+    try:
+        _stream_to_file(
+            container,
+            [
+                "tar",
+                "-C",
+                data_dir,
+                "--exclude=db.sqlite3",
+                "--exclude=db.sqlite3-wal",
+                "--exclude=db.sqlite3-shm",
+                "-czf",
+                "-",
+                ".",
+            ],
+            dest,
+        )
+    finally:
+        _run(container, ["rm", "-f", backup_file], check=False)
+
+    return getsize(dest)
+
+
+def next_backup_dt(now, backup_time):
+    """Return the next datetime matching HH:MM in ``backup_time``."""
+    hour, minute = (int(x) for x in backup_time.split(":", maxsplit=1))
+    target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= now:
+        target += timedelta(days=1)
+    return target
+
+
+def run_backup(container, data_dir, parent_id, tz):
+    """Perform one full backup-and-upload cycle."""
+    now = datetime.now(tz)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        dest = Path(tmpdir) / "vaultwarden_backup.tar.gz"
+        size = backup_vaultwarden(container, data_dir, str(dest))
+        name = f"vaultwarden_backup_{now.isoformat()}.tar.gz"
+        file_id = upload_to_drive(str(dest), name, parent_id)
+        log.info("Uploaded %s (%s bytes) as Drive file %s", name, size, file_id)
+
+
+def main():
+    """Wait for BACKUP_TIME each day and run the backup forever."""
+    logging.basicConfig(
+        level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+    parent_id = os.environ["DRIVE_PARENT_ID"]
+    container = os.environ.get("VAULTWARDEN_CONTAINER", "vaultwarden")
+    data_dir = os.environ.get("VAULTWARDEN_DATA_DIR", "/data")
+    backup_time = os.environ.get("BACKUP_TIME", "02:00")
+    tz = ZoneInfo(os.environ.get("TZ", "America/New_York"))
+
+    if os.environ.get("RUN_ON_START", "").lower() in ("1", "true", "yes"):
+        log.info("RUN_ON_START set; backing up immediately")
+        run_backup(container, data_dir, parent_id, tz)
+
+    while True:
+        now = datetime.now(tz)
+        target = next_backup_dt(now, backup_time)
+        sleep_seconds = max(1.0, (target - now).total_seconds())
+        log.info("Next Vaultwarden backup at %s (%0.0fs from now)", target, sleep_seconds)
+        time.sleep(sleep_seconds)
+
+        try:
+            run_backup(container, data_dir, parent_id, tz)
+        except Exception:  # pylint: disable=broad-exception-caught
+            log.exception("Nightly Vaultwarden backup failed; will retry tomorrow")
+
+
+if __name__ == "__main__":
+    main()
