@@ -17,6 +17,7 @@ import time
 from datetime import datetime, timedelta
 from os.path import basename, getsize
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
@@ -28,6 +29,9 @@ from googleapiclient.http import MediaFileUpload
 log = logging.getLogger("vaultwarden_backup")
 
 BACKUP_PATH_RE = re.compile(r"Backup to '([^']+)' was successful")
+# Discord's Cloudflare edge rejects the default "Python-urllib/x.y" User-Agent
+# with HTTP 403 (Cloudflare error 1010), so always send a custom one.
+DISCORD_USER_AGENT = "DiscordBot (vaultwarden-backup, 1.0)"
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
 
@@ -152,6 +156,29 @@ def next_backup_dt(now, backup_time):
     return target
 
 
+def _read_http_error_body(exc):
+    """Return the (truncated) response body of an HTTPError, if readable."""
+    try:
+        raw = exc.read()
+    except Exception:  # pylint: disable=broad-exception-caught
+        return "<unreadable body>"
+    text = raw.decode("utf-8", "replace").strip()
+    return text[:500] if text else "<empty body>"
+
+
+def _discord_error_hint(status, body):
+    """Return a hint for common Discord webhook failures."""
+    if status == 403 and "1010" in body:
+        return " (blocked by Cloudflare; check the User-Agent header)"
+    if status in (401, 404) or '"code": 10015' in body:
+        return " (webhook URL is invalid or was deleted)"
+    if status == 403:
+        return " (webhook lacks permission or was deleted)"
+    if status == 429:
+        return " (rate limited by Discord)"
+    return ""
+
+
 def send_discord_message(content):
     """Send a Discord webhook message. Missing/invalid webhooks are logged."""
     webhook_url = os.environ.get("DISCORD_WEBHOOK_URL")
@@ -167,11 +194,22 @@ def send_discord_message(content):
         request = Request(
             webhook_url,
             data=data,
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": DISCORD_USER_AGENT,
+            },
             method="POST",
         )
         with urlopen(request, timeout=10) as response:
             log.info("Discord alert sent (HTTP %s)", response.status)
+    except HTTPError as exc:
+        body = _read_http_error_body(exc)
+        log.warning(
+            "Failed to send Discord alert (HTTP %s): %s%s",
+            exc.code,
+            body,
+            _discord_error_hint(exc.code, body),
+        )
     except Exception:  # pylint: disable=broad-exception-caught
         log.warning("Failed to send Discord alert", exc_info=True)
 
